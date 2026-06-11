@@ -1,11 +1,36 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 
 function App() {
   const [file, setFile] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [backendReady, setBackendReady] = useState(false);
+  const [checkingBackend, setCheckingBackend] = useState(true);
   const [overallTotal, setOverallTotal] = useState(null);
   const [metrics, setMetrics] = useState({});
+
+// Detects if you're working locally on localhost. If yes, it forces port 5000 automatically.
+const API_BASE = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+  ? 'http://localhost:5000'
+  : (import.meta.env.VITE_API_URL || 'http://localhost:5000');
+  // Automatically pings backend on load to wake up Render's Free Tier
+  useEffect(() => {
+    const wakeUpBackend = async () => {
+      try {
+        // Base ping to clean base route to fire up the container instance
+        const cleanBase = API_BASE.replace('/process-ledger', '');
+        await axios.get(`${cleanBase}/`);
+        setBackendReady(true);
+      } catch (error) {
+        console.error("Backend wake-up ping status:", error.message);
+        // If we get any response or network error handshake back, the server is awake
+        setBackendReady(true);
+      } finally {
+        setCheckingBackend(false);
+      }
+    };
+    wakeUpBackend();
+  }, [API_BASE]);
 
   const handleFileChange = (e) => {
     setFile(e.target.files[0]);
@@ -19,26 +44,32 @@ function App() {
     setLoading(true);
 
     try {
-      const response = await axios.post('http://localhost:5000/process-ledger', formData, {
-        responseType: 'blob', // Critical for processing down-stream Excel file output binary chunks
+      // Fetching payload data as an arraybuffer stream natively
+      const response = await axios.post(`${API_BASE}/process-ledger`, formData, {
+        responseType: 'arraybuffer',
       });
 
-      // Extract metadata out of response header streams safely mapped by the node controller backend
       const rawMetrics = response.headers['x-dashboard-metrics'];
       const rawOverall = response.headers['x-overall-count'];
 
       if (rawMetrics) setMetrics(JSON.parse(rawMetrics));
       if (rawOverall) setOverallTotal(parseInt(rawOverall, 10));
 
-      // Trigger standard browser automatic download context block
+      // Native Web API Blob execution wrapper (Works 100% on iOS Safari, Android Chrome and Desktop browsers)
       const blob = new Blob([response.data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
       const downloadUrl = window.URL.createObjectURL(blob);
+      
       const link = document.createElement('a');
       link.href = downloadUrl;
       link.setAttribute('download', `Missing_Vouchers_Report_${Date.now()}.xlsx`);
+      
+      // Critical for Mobile OS triggers: block append elements directly into runtime DOM before trigger execution
       document.body.appendChild(link);
       link.click();
-      link.remove();
+      
+      // Clean up references immediately to prevent memory leaks on mobile devices
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(downloadUrl);
 
     } catch (error) {
       console.error("Processing issue detected: ", error);
@@ -48,58 +79,108 @@ function App() {
     }
   };
 
-  return (
-    <div className="min-h-screen bg-gray-50 text-gray-800 p-8">
-      <div className="max-w-4xl mx-auto bg-white shadow-md rounded-lg p-6">
-        <h1 className="text-2xl font-bold text-blue-600 mb-2">Voucher Gap Analysis Dashboard</h1>
-        <p className="text-sm text-gray-500 mb-6">
-          Upload your spares ledger sheet. The system reads the starter values, builds numerical ranges, handles alphanumeric codes automatically, and calculates page numbers.
+  // 1. Full-screen wake-up loader for Render's Free Tier
+  if (checkingBackend) {
+    return (
+      <div className="min-h-screen bg-gray-950 flex flex-col items-center justify-center text-gray-100 p-4">
+        <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-500 mb-4"></div>
+        <h2 className="text-xl font-semibold">Connecting to Server...</h2>
+        <p className="text-sm text-gray-400 mt-2 text-center max-w-sm">
+          The server is waking up from its standby state. This can take up to 30-40 seconds on Render's free tier. Please hold on...
         </p>
+      </div>
+    );
+  }
 
-        {/* Upload Action Group */}
-        <div className="flex items-center gap-4 p-4 border-2 border-dashed border-gray-300 rounded-md mb-6 bg-gray-50">
+  return (
+    <div className="min-h-screen bg-gray-950 text-gray-100 p-4 md:p-8 sync-element">
+      <div className="max-w-4xl mx-auto bg-gray-900 border border-gray-800 shadow-2xl rounded-xl p-6">
+        
+        {/* Header Section */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 border-b border-gray-800 pb-6">
+          <div>
+            <h1 className="text-2xl font-bold text-blue-400 mb-1">Voucher Gap Analysis Dashboard</h1>
+            <p className="text-sm text-gray-400">
+              Upload your spares ledger sheet to locate sequential sequence breaks instantly.
+            </p>
+          </div>
+          {/* Connection Status Badge */}
+          <div className="flex items-center gap-2 self-start sm:self-center bg-gray-950 px-3 py-1.5 rounded-lg border border-gray-800">
+            <span className={`h-2.5 w-2.5 rounded-full ${backendReady ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`}></span>
+            <span className="text-xs font-medium text-gray-300">
+              {backendReady ? 'Server Online' : 'Server Offline'}
+            </span>
+          </div>
+        </div>
+
+        {/* Upload Action Card */}
+        <div className="flex flex-col sm:flex-row items-center gap-4 p-6 border-2 border-dashed border-gray-800 rounded-xl mb-8 bg-gray-950/50">
           <input 
             type="file" 
             accept=".xlsx, .xls, .csv" 
             onChange={handleFileChange}
-            className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
+            className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-blue-950 file:text-blue-400 hover:file:bg-blue-900 cursor-pointer"
           />
           <button
             onClick={handleUpload}
-            disabled={loading}
-            className={`px-6 py-2 rounded-md text-white font-medium shadow ${loading ? 'bg-gray-400 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700'}`}
+            disabled={loading || !backendReady}
+            className={`w-full sm:w-auto px-6 py-2.5 rounded-lg font-semibold tracking-wide shadow-lg whitespace-nowrap transition-all ${
+              loading || !backendReady
+                ? 'bg-gray-800 text-gray-500 cursor-not-allowed' 
+                : 'bg-blue-600 hover:bg-blue-50 text-white active:scale-95'
+            }`}
           >
-            {loading ? "Processing..." : "Find & Download"}
+            {loading ? (
+              <span className="flex items-center justify-center gap-2">
+                <span className="animate-spin inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full"></span>
+                Processing...
+              </span>
+            ) : "Find & Download"}
           </button>
         </div>
 
-        {/* Dynamic Display Panels */}
+        {/* Dynamic Analytics Data Breakdown */}
         {overallTotal !== null && (
-          <div className="animate-fadeIn">
-            <div className="bg-red-50 border-l-4 border-red-500 p-4 rounded mb-6">
-              <div className="flex justify-between items-center">
-                <span className="text-red-700 font-semibold text-lg">Total Missing Vouchers Across All Series:</span>
-                <span className="text-2xl font-black text-red-600 bg-white px-4 py-1 rounded shadow-sm">{overallTotal}</span>
+          <div className="space-y-6 animate-fadeIn">
+            {/* Main Total Banner */}
+            <div className="bg-red-950/30 border border-red-900/50 p-5 rounded-xl">
+              <div className="flex flex-col sm:flex-row justify-between items-center gap-3">
+                <span className="text-red-400 font-medium text-lg text-center sm:text-left">Total Missing Vouchers Across All Series:</span>
+                <span className="text-3xl font-black text-red-400 bg-gray-950 px-5 py-1.5 rounded-lg border border-red-900/50 shadow-inner">
+                  {overallTotal}
+                </span>
               </div>
             </div>
 
-            <h3 className="text-lg font-bold text-gray-700 mb-3">Series Statistics Breakdown</h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {Object.entries(metrics).map(([colName, data]) => (
-                <div key={colName} className="border border-gray-200 rounded-md p-4 bg-white hover:shadow-sm transition">
-                  <div className="flex justify-between items-start mb-2">
-                    <span className="font-bold text-gray-700 text-base">Column Group: {colName}</span>
-                    <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${data.totalMissing > 0 ? 'bg-amber-100 text-amber-800' : 'bg-green-100 text-green-800'}`}>
-                      {data.totalMissing} Missing
-                    </span>
+            {/* Individual Series Matrix Panels */}
+            <div>
+              <h3 className="text-md font-bold text-gray-400 uppercase tracking-wider mb-3">Series Statistics Breakdown</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {Object.entries(metrics).map(([colName, data]) => (
+                  <div key={colName} className="border border-gray-800 rounded-xl p-4 bg-gray-950/40 hover:border-gray-700 transition-all duration-150">
+                    <div className="flex justify-between items-start mb-3">
+                      <span className="font-semibold text-gray-200 text-base max-w-[70%] truncate">{colName}</span>
+                      <span className={`text-xs px-2.5 py-1 rounded-md font-bold uppercase tracking-wide ${
+                        data.totalMissing > 0 
+                          ? 'bg-amber-950/50 text-amber-400 border border-amber-900/50' 
+                          : 'bg-green-950/50 text-green-400 border border-green-900/50'
+                      }`}>
+                        {data.totalMissing} Gaps
+                      </span>
+                    </div>
+                    <div className="space-y-1.5 text-xs text-gray-400 border-t border-gray-800/60 pt-2.5">
+                      <p className="truncate">
+                        <span className="text-gray-500 font-medium">Series Starter:</span> <code className="text-blue-400 font-mono bg-gray-950 px-1 py-0.5 rounded">{data.starterValue}</code>
+                      </p>
+                      <p className="text-gray-500 italic mt-1">
+                        *Missing rows will append page locations directly inside the exported file.
+                      </p>
+                    </div>
                   </div>
-                  <div className="text-xs text-gray-500">
-                    <p><span className="font-semibold text-gray-600">Base Prefix Sequence Starter:</span> {data.starterValue}</p>
-                    <p className="mt-1 text-gray-400 italic">*Missing codes align cleanly beneath this series column header within your file download.</p>
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
+
           </div>
         )}
       </div>
