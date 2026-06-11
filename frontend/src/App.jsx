@@ -165,7 +165,8 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
                           ? 'bg-amber-950/50 text-amber-400 border border-amber-900/50' 
                           : 'bg-green-950/50 text-green-400 border border-green-900/50'
                       }`}>
-                        {data.totalMissing} Gaps
+                        {data.totalMissing} Missing
+                        
                       </span>
                     </div>
                     <div className="space-y-1.5 text-xs text-gray-400 border-t border-gray-800/60 pt-2.5">
