@@ -7,6 +7,15 @@ function App() {
   const [backendReady, setBackendReady] = useState(false);
   const [checkingBackend, setCheckingBackend] = useState(true);
   const [overallTotal, setOverallTotal] = useState(null);
+  const [activeMode, setActiveMode] = useState('voucher'); // 'voucher' | 'hsn'
+  const [hsnFile, setHsnFile] = useState(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [sheets, setSheets] = useState([]);
+  const [selectedSheet, setSelectedSheet] = useState('');
+  const [hsnColIndex, setHsnColIndex] = useState('');
+  const [qtyColIndex, setQtyColIndex] = useState('');
+  const [hsnLoading, setHsnLoading] = useState(false);
+  const [hsnSummary, setHsnSummary] = useState(null);
   const [metrics, setMetrics] = useState({});
 
 // Detects if you're working locally on localhost. If yes, it forces port 5000 automatically.
@@ -79,6 +88,97 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
     }
   };
 
+  const autoSelectColumns = (headers = []) => {
+    const hsnMatch = headers.find(h => /hsn/i.test(h.name));
+    const qtyMatch =
+      headers.find(h => /invoi?o?ced\s*(qty|quantity)/i.test(h.name)) ||
+      headers.find(h => /\bqty\b|quantity/i.test(h.name));
+
+    setHsnColIndex(hsnMatch ? String(hsnMatch.colIndex) : (headers[0] ? String(headers[0].colIndex) : ''));
+    setQtyColIndex(qtyMatch ? String(qtyMatch.colIndex) : (headers[1] ? String(headers[1].colIndex) : ''));
+  };
+
+  const handleHsnFileChange = async (e) => {
+    const chosen = e.target.files[0];
+    setHsnFile(chosen || null);
+    setSheets([]);
+    setSelectedSheet('');
+    setHsnColIndex('');
+    setQtyColIndex('');
+    setHsnSummary(null);
+
+    if (!chosen) return;
+
+    const formData = new FormData();
+    formData.append('file', chosen);
+    setInspecting(true);
+
+    try {
+      const res = await axios.post(`${API_BASE}/inspect-excel`, formData);
+      const detectedSheets = res.data?.sheets || [];
+      setSheets(detectedSheets);
+
+      if (detectedSheets.length > 0) {
+        setSelectedSheet(detectedSheets[0].name);
+        autoSelectColumns(detectedSheets[0].headers);
+      }
+    } catch (error) {
+      console.error("Inspect error:", error);
+      alert("Failed to read sheets/columns from the uploaded file.");
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const handleSheetChange = (e) => {
+    const sheetName = e.target.value;
+    setSelectedSheet(sheetName);
+    setHsnSummary(null);
+    const sheetObj = sheets.find(s => s.name === sheetName);
+    autoSelectColumns(sheetObj?.headers || []);
+  };
+
+  const handleHsnProcess = async () => {
+    if (!hsnFile) return alert("Please select an Excel or CSV file first.");
+    if (!selectedSheet || !hsnColIndex || !qtyColIndex) {
+      return alert("Please select a sheet, HSN Code column, and Quantity column.");
+    }
+
+    const formData = new FormData();
+    formData.append('file', hsnFile);
+    formData.append('sheetName', selectedSheet);
+    formData.append('hsnColIndex', hsnColIndex);
+    formData.append('qtyColIndex', qtyColIndex);
+    setHsnLoading(true);
+
+    try {
+      const response = await axios.post(`${API_BASE}/process-hsn`, formData, {
+        responseType: 'arraybuffer',
+      });
+
+      const rawSummary = response.headers['x-hsn-summary'];
+      if (rawSummary) setHsnSummary(JSON.parse(rawSummary));
+
+      const blob = new Blob([response.data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const downloadUrl = window.URL.createObjectURL(blob);
+
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.setAttribute('download', `HSN_Summary_${Date.now()}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(downloadUrl);
+    } catch (error) {
+      console.error("HSN processing issue:", error);
+      alert("Failed to process HSN summary.");
+    } finally {
+      setHsnLoading(false);
+    }
+  };
+
+  const currentSheetHeaders = sheets.find(s => s.name === selectedSheet)?.headers || [];
+
   // 1. Full-screen wake-up loader for Render's Free Tier
   if (checkingBackend) {
     return (
@@ -113,6 +213,34 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
           </div>
         </div>
 
+        {/* Mode Switcher */}
+        <div className="grid grid-cols-2 gap-2 p-1.5 bg-gray-950 border border-gray-800 rounded-xl mb-6">
+          <button
+            type="button"
+            onClick={() => setActiveMode('voucher')}
+            className={`py-2.5 px-4 rounded-lg text-sm font-semibold transition-all ${
+              activeMode === 'voucher'
+                ? 'bg-blue-600 text-white shadow-md'
+                : 'text-gray-400 hover:text-gray-200 hover:bg-gray-900'
+            }`}
+          >
+            Voucher Gap Counter
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveMode('hsn')}
+            className={`py-2.5 px-4 rounded-lg text-sm font-semibold transition-all ${
+              activeMode === 'hsn'
+                ? 'bg-blue-600 text-white shadow-md'
+                : 'text-gray-400 hover:text-gray-200 hover:bg-gray-900'
+            }`}
+          >
+            HSN Qty Summary
+          </button>
+        </div>
+
+        {activeMode === 'voucher' && (
+          <>
         {/* Upload Action Card */}
         <div className="flex flex-col sm:flex-row items-center gap-4 p-6 border-2 border-dashed border-gray-800 rounded-xl mb-8 bg-gray-950/50">
           <input 
@@ -182,6 +310,166 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
               </div>
             </div>
 
+          </div>
+        )}
+          </>
+        )}
+
+        {activeMode === 'hsn' && (
+          <div className="space-y-6">
+            {/* HSN File Upload */}
+            <div className="flex flex-col gap-4 p-6 border-2 border-dashed border-gray-800 rounded-xl bg-gray-950/50">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-semibold text-gray-200">HSN Code Grouping &amp; Qty Summation</h2>
+                  <p className="text-xs text-gray-400">
+                    Upload an Excel or CSV report, pick a sheet and columns, and export unique HSN totals.
+                  </p>
+                </div>
+                {inspecting && (
+                  <span className="text-xs text-blue-400 flex items-center gap-2">
+                    <span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full"></span>
+                    Reading sheets...
+                  </span>
+                )}
+              </div>
+
+              <input
+                type="file"
+                accept=".xlsx, .xls, .csv"
+                onChange={handleHsnFileChange}
+                className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-blue-950 file:text-blue-400 hover:file:bg-blue-900 cursor-pointer"
+              />
+
+              {/* Sheet & Column Selectors */}
+              {sheets.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-gray-800/80">
+                  <div>
+                    <label className="block text-xs font-medium text-gray-400 mb-1.5">
+                      Select Sheet ({sheets.length} available)
+                    </label>
+                    <select
+                      value={selectedSheet}
+                      onChange={handleSheetChange}
+                      className="w-full bg-gray-900 border border-gray-700 text-gray-200 text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500"
+                    >
+                      {sheets.map((s) => (
+                        <option key={s.name} value={s.name}>
+                          {s.name} ({s.rowCount} rows)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-gray-400 mb-1.5">
+                      HSN Code Column
+                    </label>
+                    <select
+                      value={hsnColIndex}
+                      onChange={(e) => setHsnColIndex(e.target.value)}
+                      className="w-full bg-gray-900 border border-gray-700 text-gray-200 text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="">-- Choose HSN Column --</option>
+                      {currentSheetHeaders.map((h) => (
+                        <option key={h.colIndex} value={h.colIndex}>
+                          {h.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-gray-400 mb-1.5">
+                      Invoiced Qty Column
+                    </label>
+                    <select
+                      value={qtyColIndex}
+                      onChange={(e) => setQtyColIndex(e.target.value)}
+                      className="w-full bg-gray-900 border border-gray-700 text-gray-200 text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="">-- Choose Qty Column --</option>
+                      {currentSheetHeaders.map((h) => (
+                        <option key={h.colIndex} value={h.colIndex}>
+                          {h.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {sheets.length > 0 && (
+                <div className="flex justify-end pt-2">
+                  <button
+                    onClick={handleHsnProcess}
+                    disabled={hsnLoading || !backendReady || !hsnColIndex || !qtyColIndex}
+                    className={`w-full sm:w-auto px-6 py-2.5 rounded-lg font-semibold tracking-wide shadow-lg whitespace-nowrap transition-all ${
+                      hsnLoading || !backendReady || !hsnColIndex || !qtyColIndex
+                        ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
+                        : 'bg-blue-600 hover:bg-blue-500 text-white active:scale-95'
+                    }`}
+                  >
+                    {hsnLoading ? (
+                      <span className="flex items-center justify-center gap-2">
+                        <span className="animate-spin inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full"></span>
+                        Generating Excel...
+                      </span>
+                    ) : "Group & Download Excel"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* HSN Summary Results */}
+            {hsnSummary && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Unique HSN Codes</p>
+                    <p className="text-2xl font-bold text-blue-400 mt-1">{hsnSummary.uniqueHsnCount}</p>
+                  </div>
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Total Count</p>
+                    <p className="text-2xl font-bold text-emerald-400 mt-1">{hsnSummary.totalRows}</p>
+                  </div>
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Total Invoiced Qty</p>
+                    <p className="text-2xl font-bold text-amber-400 mt-1">{hsnSummary.totalInvoicedQty}</p>
+                  </div>
+                </div>
+
+                {hsnSummary.preview?.length > 0 && (
+                  <div className="border border-gray-800 rounded-xl overflow-hidden bg-gray-950/40">
+                    <div className="px-4 py-3 border-b border-gray-800 flex justify-between items-center">
+                      <h3 className="text-sm font-semibold text-gray-300">
+                        Output Preview {hsnSummary.uniqueHsnCount > 100 ? '(First 100 rows)' : ''}
+                      </h3>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-gray-900 text-gray-400 text-xs uppercase sticky top-0">
+                          <tr>
+                            <th className="px-4 py-2.5">Count</th>
+                            <th className="px-4 py-2.5">HSN Code</th>
+                            <th className="px-4 py-2.5 text-right">Total Invoiced Qty</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-800/60">
+                          {hsnSummary.preview.map((row) => (
+                            <tr key={row.hsnCode} className="hover:bg-gray-900/50">
+                              <td className="px-4 py-2 text-gray-300">{row.count}</td>
+                              <td className="px-4 py-2 font-mono text-blue-400">{row.hsnCode}</td>
+                              <td className="px-4 py-2 text-right font-semibold text-gray-200">{row.totalInvoicedQty}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
