@@ -16,11 +16,21 @@ function App() {
   const [qtyColIndex, setQtyColIndex] = useState('');
   const [hsnLoading, setHsnLoading] = useState(false);
   const [hsnSummary, setHsnSummary] = useState(null);
+
+  // GSTR-1 Multi-Sheet Consolidator state
+  const [gstr1File, setGstr1File] = useState(null);
+  const [gstr1HeaderRow, setGstr1HeaderRow] = useState(9);
+  const [gstr1Inspecting, setGstr1Inspecting] = useState(false);
+  const [gstr1Inspection, setGstr1Inspection] = useState(null);
+  const [gstr1Loading, setGstr1Loading] = useState(false);
+  const [gstr1Summary, setGstr1Summary] = useState(null);
+  const [showHeaderGuide, setShowHeaderGuide] = useState(false);
+
   const [metrics, setMetrics] = useState({});
 
 // Detects if you're working locally on localhost. If yes, it forces port 5000 automatically.
 const API_BASE = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-  ? 'http://localhost:5000'
+  ? (import.meta.env.VITE_API_URL || 'http://localhost:5000')
   : (import.meta.env.VITE_API_URL || 'http://localhost:5000');
   // Automatically pings backend on load to wake up Render's Free Tier
   useEffect(() => {
@@ -179,6 +189,82 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
 
   const currentSheetHeaders = sheets.find(s => s.name === selectedSheet)?.headers || [];
 
+  const inspectGstr1Workbook = async (targetFile, rowNum) => {
+    if (!targetFile) return;
+    const formData = new FormData();
+    formData.append('file', targetFile);
+    formData.append('headerRowNumber', String(rowNum));
+    setGstr1Inspecting(true);
+    setGstr1Summary(null);
+
+    try {
+      const res = await axios.post(`${API_BASE}/inspect-gstr1`, formData);
+      setGstr1Inspection(res.data);
+      if (res.data && !res.data.allSheetsValid) {
+        setShowHeaderGuide(true);
+      }
+    } catch (error) {
+      console.error("GSTR-1 inspect error:", error);
+      alert("Failed to inspect sheets from the uploaded Excel file.");
+    } finally {
+      setGstr1Inspecting(false);
+    }
+  };
+
+  const handleGstr1FileChange = async (e) => {
+    const chosen = e.target.files[0];
+    setGstr1File(chosen || null);
+    setGstr1Inspection(null);
+    setGstr1Summary(null);
+    if (chosen) {
+      await inspectGstr1Workbook(chosen, gstr1HeaderRow);
+    }
+  };
+
+  const handleGstr1Recheck = async () => {
+    if (!gstr1File) return;
+    const parsedRow = Math.max(1, parseInt(gstr1HeaderRow, 10) || 1);
+    setGstr1HeaderRow(parsedRow);
+    await inspectGstr1Workbook(gstr1File, parsedRow);
+  };
+
+  const handleGstr1Process = async () => {
+    if (!gstr1File) return alert("Please upload an Excel file first.");
+    if (!gstr1Inspection?.allSheetsValid) {
+      return alert("Please fix the header row number or sheet headers before consolidating.");
+    }
+
+    const formData = new FormData();
+    formData.append('file', gstr1File);
+    formData.append('headerRowNumber', String(gstr1HeaderRow));
+    setGstr1Loading(true);
+
+    try {
+      const response = await axios.post(`${API_BASE}/process-gstr1`, formData, {
+        responseType: 'arraybuffer',
+      });
+
+      const rawSummary = response.headers['x-gstr1-summary'];
+      if (rawSummary) setGstr1Summary(JSON.parse(rawSummary));
+
+      const blob = new Blob([response.data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const downloadUrl = window.URL.createObjectURL(blob);
+
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.setAttribute('download', `GSTR1_HSN_Consolidated_${Date.now()}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(downloadUrl);
+    } catch (error) {
+      console.error("GSTR-1 processing error:", error);
+      alert("Failed to consolidate GSTR-1 workbook.");
+    } finally {
+      setGstr1Loading(false);
+    }
+  };
+
   // 1. Full-screen wake-up loader for Render's Free Tier
   if (checkingBackend) {
     return (
@@ -214,7 +300,7 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
         </div>
 
         {/* Mode Switcher */}
-        <div className="grid grid-cols-2 gap-2 p-1.5 bg-gray-950 border border-gray-800 rounded-xl mb-6">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-1.5 bg-gray-950 border border-gray-800 rounded-xl mb-6">
           <button
             type="button"
             onClick={() => setActiveMode('voucher')}
@@ -236,6 +322,17 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
             }`}
           >
             HSN Qty Summary
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveMode('gstr1')}
+            className={`py-2.5 px-4 rounded-lg text-sm font-semibold transition-all ${
+              activeMode === 'gstr1'
+                ? 'bg-blue-600 text-white shadow-md'
+                : 'text-gray-400 hover:text-gray-200 hover:bg-gray-900'
+            }`}
+          >
+            GSTR-1 Multi-Sheet
           </button>
         </div>
 
@@ -472,7 +569,339 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
             )}
           </div>
         )}
+
+        {activeMode === 'gstr1' && (
+          <div className="space-y-6">
+            {/* GSTR-1 File Upload & Header Row Config */}
+            <div className="flex flex-col gap-4 p-6 border-2 border-dashed border-gray-800 rounded-xl bg-gray-950/50">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-semibold text-gray-200">GSTR-1 Multi-Sheet HSN Consolidator</h2>
+                  <p className="text-xs text-gray-400">
+                    Upload a multi-sheet GSTR-1 Excel workbook. All sheets must share the same single-row header position.
+                  </p>
+                </div>
+                {gstr1Inspecting && (
+                  <span className="text-xs text-blue-400 flex items-center gap-2">
+                    <span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full"></span>
+                    Checking sheets...
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                <div className="flex-1">
+                  <label className="block text-xs font-medium text-gray-400 mb-1.5">
+                    Upload Multi-Sheet Workbook (.xlsx / .xls)
+                  </label>
+                  <input
+                    type="file"
+                    accept=".xlsx, .xls"
+                    onChange={handleGstr1FileChange}
+                    className="block w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-blue-950 file:text-blue-400 hover:file:bg-blue-900 cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-end gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-gray-400 mb-1.5">
+                      Header Row #
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={gstr1HeaderRow}
+                      onChange={(e) => setGstr1HeaderRow(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && handleGstr1Recheck()}
+                      className="w-24 bg-gray-900 border border-gray-700 text-gray-200 text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  {gstr1File && (
+                    <button
+                      type="button"
+                      onClick={handleGstr1Recheck}
+                      disabled={gstr1Inspecting}
+                      className="px-4 py-2 rounded-lg text-sm font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition-all"
+                    >
+                      Check Row
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Detected Sheets & Header Validation Status */}
+            {gstr1Inspection && (
+              <div className="space-y-4">
+                <div className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  gstr1Inspection.allSheetsValid
+                    ? 'bg-green-950/30 border-green-900/60 text-green-300'
+                    : 'bg-red-950/30 border-red-900/60 text-red-300'
+                }`}>
+                  <div className="flex items-center gap-3">
+                    <span className={`h-3 w-3 rounded-full shrink-0 ${
+                      gstr1Inspection.allSheetsValid ? 'bg-green-500' : 'bg-red-500 animate-pulse'
+                    }`}></span>
+                    <div className="text-sm">
+                      <p className="font-semibold">
+                        {gstr1Inspection.allSheetsValid
+                          ? `All ${gstr1Inspection.sheets.length} sheet(s) verified at Header Row ${gstr1Inspection.headerRowNumber}`
+                          : `Header issue detected at Row ${gstr1Inspection.headerRowNumber}`}
+                      </p>
+                      {!gstr1Inspection.allSheetsValid && (
+                        <div className="mt-1 space-y-1.5">
+                          <p className="text-xs text-red-200/80">
+                            Update the Header Row # above and click &quot;Check Row&quot;, or ensure every sheet has a single-row header at row {gstr1Inspection.headerRowNumber}.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setShowHeaderGuide(true)}
+                            className="text-xs font-semibold underline text-amber-300 hover:text-amber-200"
+                          >
+                            View Expected Header Names &amp; Guide
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleGstr1Process}
+                    disabled={!gstr1Inspection.allSheetsValid || gstr1Loading || !backendReady}
+                    className={`px-5 py-2.5 rounded-lg text-sm font-semibold whitespace-nowrap transition-all ${
+                      !gstr1Inspection.allSheetsValid || gstr1Loading || !backendReady
+                        ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
+                        : 'bg-blue-600 hover:bg-blue-500 text-white active:scale-95 shadow-lg'
+                    }`}
+                  >
+                    {gstr1Loading ? (
+                      <span className="flex items-center gap-2">
+                        <span className="animate-spin inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full"></span>
+                        Consolidating...
+                      </span>
+                    ) : 'Consolidate & Download Excel'}
+                  </button>
+                </div>
+
+                {/* Detected Sheets List */}
+                <div>
+                  <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2.5">
+                    Detected Sheets ({gstr1Inspection.sheets.length})
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {gstr1Inspection.sheets.map((s) => {
+                      const badgeStyles =
+                        s.status === 'valid'
+                          ? 'bg-green-950/50 text-green-400 border-green-900/60'
+                          : s.status === 'warning'
+                          ? 'bg-amber-950/50 text-amber-400 border-amber-900/60'
+                          : 'bg-red-950/50 text-red-400 border-red-900/60';
+                      const dotColor =
+                        s.status === 'valid'
+                          ? 'bg-green-500'
+                          : s.status === 'warning'
+                          ? 'bg-amber-400'
+                          : 'bg-red-500';
+
+                      return (
+                        <div key={s.name} className="border border-gray-800 rounded-xl p-3.5 bg-gray-950/50">
+                          <div className="flex items-center justify-between gap-2 mb-1.5">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${dotColor}`}></span>
+                              <span className="font-semibold text-gray-200 text-sm truncate">{s.name}</span>
+                            </div>
+                            <span className={`text-[11px] px-2 py-0.5 rounded border font-semibold shrink-0 ${badgeStyles}`}>
+                              {s.hsnRowCount !== null && s.hsnRowCount !== undefined
+                                ? `${s.hsnRowCount} HSN rows`
+                                : `${s.rowCount} total rows`}
+                            </span>
+                          </div>
+                          <p className="text-xs text-gray-400">{s.message}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* GSTR-1 Grand Summary Output */}
+            {gstr1Summary && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Unique HSNs</p>
+                    <p className="text-2xl font-bold text-blue-400 mt-1">{gstr1Summary.uniqueHsnCount}</p>
+                  </div>
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Total Amount</p>
+                    <p className="text-xl font-bold text-emerald-400 mt-1">
+                      {gstr1Summary.grandTotals.totalAmount.toLocaleString('en-IN')}
+                    </p>
+                  </div>
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Taxable Amount</p>
+                    <p className="text-xl font-bold text-gray-200 mt-1">
+                      {gstr1Summary.grandTotals.taxableAmount.toLocaleString('en-IN')}
+                    </p>
+                  </div>
+                  <div className="bg-gray-950/60 border border-gray-800 rounded-xl p-4">
+                    <p className="text-xs text-gray-400 uppercase tracking-wider">Total Tax</p>
+                    <p className="text-xl font-bold text-amber-400 mt-1">
+                      {gstr1Summary.grandTotals.taxAmount.toLocaleString('en-IN')}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="border border-gray-800 rounded-xl overflow-hidden bg-gray-950/40">
+                  <div className="px-4 py-3 border-b border-gray-800">
+                    <h3 className="text-sm font-semibold text-gray-300">Sheet-Wise Summary Breakdown</h3>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-gray-900 text-gray-400 text-xs uppercase">
+                        <tr>
+                          <th className="px-4 py-2.5">Sheet Name</th>
+                          <th className="px-4 py-2.5 text-right">Unique HSNs</th>
+                          <th className="px-4 py-2.5 text-right">Taxable Amount</th>
+                          <th className="px-4 py-2.5 text-right">Total Tax</th>
+                          <th className="px-4 py-2.5 text-right">Total Amount</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-800/60">
+                        {gstr1Summary.perSheetSummaries.map((s) => (
+                          <tr key={s.sheetName} className="hover:bg-gray-900/50">
+                            <td className="px-4 py-2 font-medium text-gray-200">{s.sheetName}</td>
+                            <td className="px-4 py-2 text-right text-blue-400">{s.uniqueHsnCount}</td>
+                            <td className="px-4 py-2 text-right text-gray-300">{s.taxableAmount.toLocaleString('en-IN')}</td>
+                            <td className="px-4 py-2 text-right text-amber-400">{s.taxAmount.toLocaleString('en-IN')}</td>
+                            <td className="px-4 py-2 text-right font-semibold text-emerald-400">{s.totalAmount.toLocaleString('en-IN')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Header Naming & Alignment Pop-Up Modal */}
+      {showHeaderGuide && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-gray-900 border border-gray-700 rounded-2xl max-w-2xl w-full max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-gray-800 bg-gray-950/70">
+              <div>
+                <h3 className="text-lg font-bold text-amber-400">Header Alignment &amp; Accepted Names</h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  Keep all headers on a single straight row (same row # in every sheet).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowHeaderGuide(false)}
+                className="text-gray-400 hover:text-white px-2.5 py-1 rounded-lg hover:bg-gray-800 text-sm font-semibold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5 text-sm">
+              {/* Highlight current sheet issues if any */}
+              {gstr1Inspection && !gstr1Inspection.allSheetsValid && (
+                <div className="bg-red-950/40 border border-red-900/60 rounded-xl p-4 space-y-2">
+                  <p className="text-xs font-bold uppercase tracking-wider text-red-400">
+                    Issues Found at Row {gstr1Inspection.headerRowNumber}
+                  </p>
+                  <ul className="space-y-1.5 text-xs text-red-200">
+                    {gstr1Inspection.sheets
+                      .filter((s) => !s.valid)
+                      .map((s) => (
+                        <li key={s.name}>
+                          <span className="font-semibold text-white">{s.name}:</span> {s.message}
+                        </li>
+                      ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Key Rules */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="bg-blue-950/30 border border-blue-900/50 rounded-xl p-3 text-blue-200">
+                  <span className="font-bold text-blue-400 block mb-0.5">Column Order Not Needed</span>
+                  Columns can be in any left-to-right order in your Excel sheet.
+                </div>
+                <div className="bg-emerald-950/30 border border-emerald-900/50 rounded-xl p-3 text-emerald-200">
+                  <span className="font-bold text-emerald-400 block mb-0.5">Case-Insensitive Matching</span>
+                  LOWERCASE, UPPERCASE, or Mixed Case are all accepted as long as the wording matches.
+                </div>
+              </div>
+
+              {/* Expected Header Names Table */}
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-2">
+                  Accepted Column Header Names
+                </h4>
+                <div className="border border-gray-800 rounded-xl overflow-hidden">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-gray-950 text-gray-400 uppercase">
+                      <tr>
+                        <th className="px-3.5 py-2.5">Field</th>
+                        <th className="px-3.5 py-2.5">Type</th>
+                        <th className="px-3.5 py-2.5">Accepted Header Names</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-800/70 text-gray-300">
+                      {[
+                        ['HSN / SAC', 'Required', 'HSN/SAC, HSN, HSN Code, HSN/SAC Code'],
+                        ['Total Amount', 'Required', 'Total Amount, Total Value, Total Invoice Value'],
+                        ['Taxable Amount', 'Required', 'Taxable Amount, Taxable Value'],
+                        ['Tax Amount', 'Required', 'Tax Amount, Total Tax, Total Tax Amount'],
+                        ['Description', 'Optional', 'Description, Desc'],
+                        ['Type of Supply', 'Optional', 'Type of Supply, Supply Type'],
+                        ['UQC', 'Optional', 'UQC, Unit'],
+                        ['Quantity', 'Optional', 'Quantity, Total Quantity, Qty, Total Qty'],
+                        ['Tax Rate', 'Optional', 'Tax Rate, Rate, GST Rate'],
+                        ['IGST', 'Optional', 'IGST, Integrated Tax, Integrated Tax Amount, Integrated Tax GST, IGST Amount'],
+                        ['CGST', 'Optional', 'CGST, Central Tax, Central Tax Amount, Central Tax GST, CGST Amount'],
+                        ['SGST / UTGST', 'Optional', 'SGST/UTGST, SGST, UTGST, State Tax, State Tax Amount, State Tax GST, SGST/UTGST Amount, SGST Amount'],
+                        ['Cess', 'Optional', 'Cess, Cess Amount'],
+                      ].map(([field, req, aliases]) => (
+                        <tr key={field} className="hover:bg-gray-800/30">
+                          <td className="px-3.5 py-2 font-semibold text-gray-200 whitespace-nowrap">{field}</td>
+                          <td className="px-3.5 py-2 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              req === 'Required'
+                                ? 'bg-amber-950/60 text-amber-400 border border-amber-900/60'
+                                : 'bg-gray-800 text-gray-400'
+                            }`}>
+                              {req}
+                            </span>
+                          </td>
+                          <td className="px-3.5 py-2 font-mono text-gray-300">{aliases}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-gray-800 bg-gray-950/70 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowHeaderGuide(false)}
+                className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-all"
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -319,4 +319,487 @@ app.post('/process-hsn', upload.single('file'), async (req, res) => {
     }
 });
 
-app.listen(5000, () => console.log(`Voucher engine running on port 5000`));
+// --- GSTR-1 Multi-Sheet HSN Consolidator ---
+const GSTR1_HEADER_ALIASES = {
+    hsn: ['hsn/sac', 'hsn', 'hsn code', 'hsn/sac code'],
+    description: ['description', 'desc'],
+    typeOfSupply: ['type of supply', 'supply type'],
+    uqc: ['uqc', 'unit'],
+    quantity: ['quantity', 'total quantity', 'qty', 'total qty'],
+    totalAmount: ['total amount', 'total value', 'total invoice value'],
+    taxRate: ['tax rate', 'rate', 'gst rate'],
+    taxableAmount: ['taxable amount', 'taxable value'],
+    igst: ['igst', 'integrated tax', 'integrated tax amount', 'integrated tax gst', 'igst amount'],
+    cgst: ['cgst', 'central tax', 'central tax amount', 'central tax gst', 'cgst amount'],
+    sgst: ['sgst/utgst', 'sgst', 'utgst', 'state tax', 'state tax amount', 'state tax gst', 'sgst/utgst amount', 'sgst amount'],
+    cess: ['cess', 'cess amount'],
+    taxAmount: ['tax amount', 'total tax', 'total tax amount']
+};
+
+const GSTR1_KEY_LABELS = {
+    hsn: 'HSN/SAC',
+    totalAmount: 'Total Amount / Total Value',
+    taxableAmount: 'Taxable Amount',
+    taxAmount: 'Tax Amount / Total Tax'
+};
+
+const GSTR1_REQUIRED_KEYS = ['hsn', 'totalAmount', 'taxableAmount', 'taxAmount'];
+const GSTR1_OUTPUT_HEADERS = [
+    'HSN/SAC', 'Description', 'UQC', 'Quantity', 'Total Amount',
+    'Tax Rate', 'Taxable Amount', 'IGST', 'CGST', 'SGST/UTGST', 'Cess', 'Tax Amount'
+];
+const GSTR1_NUMERIC_KEYS = ['quantity', 'totalAmount', 'taxableAmount', 'igst', 'cgst', 'sgst', 'cess', 'taxAmount'];
+
+function normalizeHeaderText(val) {
+    return String(val || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function inspectSheetAtRow(ws, headerRowNumber) {
+    const row = ws.getRow(headerRowNumber);
+    const colMap = {};
+    const rawHeaders = [];
+    const unrecognizedHeaders = [];
+
+    row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+        const raw = String(getCellScalar(cell)).replace(/\s+/g, ' ').trim();
+        if (!raw) return;
+        rawHeaders.push(raw);
+        const norm = normalizeHeaderText(raw);
+
+        let matched = false;
+        for (const [key, aliases] of Object.entries(GSTR1_HEADER_ALIASES)) {
+            if (aliases.includes(norm)) {
+                if (!colMap[key]) colMap[key] = colNumber;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            unrecognizedHeaders.push(raw);
+        }
+    });
+
+    const missingRequired = GSTR1_REQUIRED_KEYS
+        .filter(k => !colMap[k])
+        .map(k => GSTR1_KEY_LABELS[k] || k);
+
+    return {
+        colMap,
+        rawHeaders,
+        unrecognizedHeaders,
+        missingRequired,
+        detectedKeys: Object.keys(colMap).filter(k => k !== 'typeOfSupply').sort()
+    };
+}
+
+function validateWorkbookHeaders(workbook, headerRowNumber) {
+    let referenceKeys = null;
+    const sheetResults = [];
+
+    for (let idx = 0; idx < workbook.worksheets.length; idx++) {
+        const ws = workbook.worksheets[idx];
+        const name = ws.name || `Sheet${idx + 1}`;
+        const info = inspectSheetAtRow(ws, headerRowNumber);
+
+        let status = 'valid';
+        let valid = true;
+        const issues = [];
+
+        if (info.rawHeaders.length === 0) {
+            status = 'error';
+            valid = false;
+            issues.push(`No headers found at row ${headerRowNumber}.`);
+        } else {
+            if (info.missingRequired.length > 0) {
+                status = 'error';
+                valid = false;
+                issues.push(`Missing required header(s): ${info.missingRequired.join(', ')}.`);
+            }
+            if (info.unrecognizedHeaders.length > 0) {
+                status = 'error';
+                valid = false;
+                issues.push(`Unrecognized column(s): ${info.unrecognizedHeaders.map(h => `"${h}"`).join(', ')}.`);
+            }
+            if (valid) {
+                const keySignature = info.detectedKeys.join('|');
+                if (referenceKeys === null) {
+                    referenceKeys = keySignature;
+                } else if (keySignature !== referenceKeys) {
+                    status = 'warning';
+                    valid = false;
+                    issues.push(`Columns at row ${headerRowNumber} do not match the first sheet.`);
+                }
+            }
+        }
+
+        let hsnRowCount = null;
+        if (info.colMap.hsn) {
+            hsnRowCount = 0;
+            ws.eachRow((row, rowNumber) => {
+                if (rowNumber <= headerRowNumber) return;
+                const hsn = String(getCellScalar(row.getCell(info.colMap.hsn))).trim();
+                if (!hsn) return;
+                if (/^(b2b|b2c)\s*supplies$/i.test(hsn)) return;
+                if (/^(grand\s*)?total$/i.test(hsn)) return;
+                hsnRowCount += 1;
+            });
+        }
+
+        sheetResults.push({
+            name,
+            rowCount: ws.rowCount,
+            hsnRowCount,
+            valid,
+            status,
+            message: valid ? `All ${info.rawHeaders.length} headers matched at row ${headerRowNumber}` : issues.join(' '),
+            detectedHeaders: info.rawHeaders,
+            unrecognizedHeaders: info.unrecognizedHeaders,
+            colMap: info.colMap
+        });
+    }
+
+    const allSheetsValid = sheetResults.length > 0 && sheetResults.every(s => s.valid);
+    return { allSheetsValid, sheetResults };
+}
+
+function roundMoney(num) {
+    return Number((num || 0).toFixed(2));
+}
+
+function createEmptyTotals() {
+    return {
+        quantity: 0,
+        totalAmount: 0,
+        taxableAmount: 0,
+        igst: 0,
+        cgst: 0,
+        sgst: 0,
+        cess: 0,
+        taxAmount: 0
+    };
+}
+
+function addIntoEntry(target, rowData) {
+    for (const k of GSTR1_NUMERIC_KEYS) {
+        target[k] += rowData[k];
+    }
+}
+
+function mergeRowIntoMap(map, hsn, rowData) {
+    if (!map.has(hsn)) {
+        map.set(hsn, {
+            description: rowData.description,
+            uqc: rowData.uqc,
+            taxRate: rowData.taxRate,
+            ...createEmptyTotals()
+        });
+    }
+    const entry = map.get(hsn);
+    if (!entry.description && rowData.description) entry.description = rowData.description;
+    if (!entry.uqc && rowData.uqc) entry.uqc = rowData.uqc;
+    if ((entry.taxRate === '' || entry.taxRate === null || entry.taxRate === undefined) && rowData.taxRate !== '') {
+        entry.taxRate = rowData.taxRate;
+    }
+    addIntoEntry(entry, rowData);
+}
+
+function sortHsnEntries(map) {
+    return Array.from(map.entries()).sort((a, b) =>
+        a[0].localeCompare(b[0], undefined, { numeric: true, sensitivity: 'base' })
+    );
+}
+
+function buildGstr1RowArray(hsn, entry) {
+    return [
+        hsn,
+        entry.description || '',
+        entry.uqc || '',
+        Number(entry.quantity.toFixed(4)),
+        roundMoney(entry.totalAmount),
+        entry.taxRate !== '' && entry.taxRate !== null && entry.taxRate !== undefined ? entry.taxRate : '',
+        roundMoney(entry.taxableAmount),
+        roundMoney(entry.igst),
+        roundMoney(entry.cgst),
+        roundMoney(entry.sgst),
+        roundMoney(entry.cess),
+        roundMoney(entry.taxAmount)
+    ];
+}
+
+function buildGstr1TotalArray(label, totals) {
+    return [
+        label,
+        '',
+        '',
+        Number(totals.quantity.toFixed(4)),
+        roundMoney(totals.totalAmount),
+        '',
+        roundMoney(totals.taxableAmount),
+        roundMoney(totals.igst),
+        roundMoney(totals.cgst),
+        roundMoney(totals.sgst),
+        roundMoney(totals.cess),
+        roundMoney(totals.taxAmount)
+    ];
+}
+
+// Styling helpers (only for headings, section banners, and totals — never data rows)
+const GSTR1_STYLES = {
+    sheetTitle: { fill: 'FFCBD5E1', font: { bold: true, size: 13, color: { argb: 'FF000000' } } },
+    colHeader: { fill: 'FFD4A017', font: { bold: true, size: 12, color: { argb: 'FF000000' } } }, // Dark Yellow + Black Bold
+    b2b: { fill: 'FFBFDBFE', font: { bold: true, size: 12, color: { argb: 'FF000000' } } },       // Soft Blue
+    b2c: { fill: 'FFA7F3D0', font: { bold: true, size: 12, color: { argb: 'FF000000' } } },       // Soft Mint/Teal
+    sheetTotal: { fill: 'FFFED7AA', font: { bold: true, size: 12, color: { argb: 'FF000000' } } },// Soft Amber/Peach
+    grandTotal: { fill: 'FF86EFAC', font: { bold: true, size: 13, color: { argb: 'FF000000' } } } // Emerald Green
+};
+
+function styleStyledRow(row, styleDef, colCount = 12) {
+    row.height = 24;
+    for (let c = 1; c <= colCount; c++) {
+        const cell = row.getCell(c);
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: styleDef.fill } };
+        cell.font = styleDef.font;
+        cell.alignment = { vertical: 'middle' };
+        cell.border = {
+            top: { style: 'thin', color: { argb: 'FF334155' } },
+            left: { style: 'thin', color: { argb: 'FF334155' } },
+            bottom: { style: 'thin', color: { argb: 'FF334155' } },
+            right: { style: 'thin', color: { argb: 'FF334155' } }
+        };
+        if ([5, 7, 8, 9, 10, 11, 12].includes(c) && typeof cell.value === 'number') {
+            cell.numFmt = '#,##0.00';
+        }
+    }
+}
+
+function styleDataRow(row, colCount = 12) {
+    row.font = { size: 11 };
+    for (let c = 1; c <= colCount; c++) {
+        const cell = row.getCell(c);
+        cell.border = {
+            top: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+            left: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+            bottom: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+            right: { style: 'thin', color: { argb: 'FFD1D5DB' } }
+        };
+        if ([5, 7, 8, 9, 10, 11, 12].includes(c) && typeof cell.value === 'number') {
+            cell.numFmt = '#,##0.00';
+        }
+    }
+}
+
+function writeSectionToWorksheet(ws, sectionLabel, sectionStyle, hsnMap, sectionTotals) {
+    const entries = sortHsnEntries(hsnMap);
+    if (entries.length === 0) return false;
+
+    const bannerRow = ws.addRow([sectionLabel]);
+    styleStyledRow(bannerRow, sectionStyle);
+
+    const headerRow = ws.addRow(GSTR1_OUTPUT_HEADERS);
+    styleStyledRow(headerRow, GSTR1_STYLES.colHeader);
+
+    for (const [hsn, entry] of entries) {
+        const dataRow = ws.addRow(buildGstr1RowArray(hsn, entry));
+        styleDataRow(dataRow);
+    }
+
+    const totalLabel = sectionLabel.startsWith('B2B') ? 'B2B Total' : 'B2C Total';
+    const subRow = ws.addRow(buildGstr1TotalArray(totalLabel, sectionTotals));
+    styleStyledRow(subRow, sectionStyle);
+    ws.addRow([]); // Blank spacing row after section
+    return true;
+}
+
+// Inspect multi-sheet GSTR-1 workbook and validate single-row headers across all sheets
+app.post('/inspect-gstr1', upload.single('file'), async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ error: 'Please upload a valid Excel file.' });
+
+        const headerRowNumber = Math.max(1, parseInt(req.body.headerRowNumber, 10) || 9);
+        const workbook = await loadWorkbook(req.file);
+        const { allSheetsValid, sheetResults } = validateWorkbookHeaders(workbook, headerRowNumber);
+
+        return res.json({
+            headerRowNumber,
+            allSheetsValid,
+            sheets: sheetResults.map(({ colMap, ...rest }) => rest)
+        });
+    } catch (err) {
+        console.error('Inspect GSTR1 error:', err);
+        return res.status(500).json({ error: 'Failed to inspect workbook.' });
+    }
+});
+
+// Consolidate all sheets into Sheet 1 (Sheet-Wise HSN Summary) & Sheet 2 (Global HSN Summary)
+app.post('/process-gstr1', upload.single('file'), async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ error: 'Please upload a valid Excel file.' });
+
+        const headerRowNumber = Math.max(1, parseInt(req.body.headerRowNumber, 10) || 9);
+        const workbook = await loadWorkbook(req.file);
+        const { allSheetsValid, sheetResults } = validateWorkbookHeaders(workbook, headerRowNumber);
+
+        if (!allSheetsValid) {
+            return res.status(400).json({
+                error: `Header validation failed at row ${headerRowNumber}. Please fix the highlighted sheets or change the header row number.`
+            });
+        }
+
+        const globalB2bMap = new Map();
+        const globalB2cMap = new Map();
+        const globalB2bTotals = createEmptyTotals();
+        const globalB2cTotals = createEmptyTotals();
+        const globalTotals = createEmptyTotals();
+        const globalUniqueHsns = new Set();
+        const perSheetSummaries = [];
+
+        const outputWorkbook = new ExcelJS.Workbook();
+        const sheetWiseWs = outputWorkbook.addWorksheet('Sheet-Wise HSN Summary');
+        const totalB2bWs = outputWorkbook.addWorksheet('Total B2B');
+        const totalB2cWs = outputWorkbook.addWorksheet('Total B2C');
+
+        for (let idx = 0; idx < workbook.worksheets.length; idx++) {
+            const ws = workbook.worksheets[idx];
+            const sheetInfo = sheetResults[idx];
+            const colMap = sheetInfo.colMap;
+
+            const sheetB2bMap = new Map();
+            const sheetB2cMap = new Map();
+            const sheetB2bTotals = createEmptyTotals();
+            const sheetB2cTotals = createEmptyTotals();
+            const sheetTotals = createEmptyTotals();
+            const sheetUniqueHsns = new Set();
+
+            // Default section is B2C unless a B2B Supplies marker is encountered
+            let currentSection = 'B2C';
+
+            ws.eachRow((row, rowNumber) => {
+                if (rowNumber <= headerRowNumber) return;
+
+                const hsnRaw = getCellScalar(row.getCell(colMap.hsn));
+                const hsn = String(hsnRaw).trim();
+                if (!hsn) return;
+
+                if (/^b2b\s*supplies$/i.test(hsn)) {
+                    currentSection = 'B2B';
+                    return;
+                }
+                if (/^b2c\s*supplies$/i.test(hsn)) {
+                    currentSection = 'B2C';
+                    return;
+                }
+                if (/^(grand\s*)?total$/i.test(hsn)) return;
+
+                const rowData = {
+                    description: colMap.description ? String(getCellScalar(row.getCell(colMap.description))).trim() : '',
+                    uqc: colMap.uqc ? String(getCellScalar(row.getCell(colMap.uqc))).trim() : '',
+                    taxRate: colMap.taxRate ? getCellScalar(row.getCell(colMap.taxRate)) : '',
+                    quantity: colMap.quantity ? parseQuantity(getCellScalar(row.getCell(colMap.quantity))) : 0,
+                    totalAmount: colMap.totalAmount ? parseQuantity(getCellScalar(row.getCell(colMap.totalAmount))) : 0,
+                    taxableAmount: colMap.taxableAmount ? parseQuantity(getCellScalar(row.getCell(colMap.taxableAmount))) : 0,
+                    igst: colMap.igst ? parseQuantity(getCellScalar(row.getCell(colMap.igst))) : 0,
+                    cgst: colMap.cgst ? parseQuantity(getCellScalar(row.getCell(colMap.cgst))) : 0,
+                    sgst: colMap.sgst ? parseQuantity(getCellScalar(row.getCell(colMap.sgst))) : 0,
+                    cess: colMap.cess ? parseQuantity(getCellScalar(row.getCell(colMap.cess))) : 0,
+                    taxAmount: colMap.taxAmount ? parseQuantity(getCellScalar(row.getCell(colMap.taxAmount))) : 0
+                };
+
+                sheetUniqueHsns.add(hsn);
+                globalUniqueHsns.add(hsn);
+
+                if (currentSection === 'B2B') {
+                    mergeRowIntoMap(sheetB2bMap, hsn, rowData);
+                    addIntoEntry(sheetB2bTotals, rowData);
+                    mergeRowIntoMap(globalB2bMap, hsn, rowData);
+                    addIntoEntry(globalB2bTotals, rowData);
+                } else {
+                    mergeRowIntoMap(sheetB2cMap, hsn, rowData);
+                    addIntoEntry(sheetB2cTotals, rowData);
+                    mergeRowIntoMap(globalB2cMap, hsn, rowData);
+                    addIntoEntry(globalB2cTotals, rowData);
+                }
+
+                addIntoEntry(sheetTotals, rowData);
+                addIntoEntry(globalTotals, rowData);
+            });
+
+            // Write sheet section into Sheet 1 (Sheet-Wise HSN Summary)
+            const titleRow = sheetWiseWs.addRow([`Sheet: ${sheetInfo.name}`]);
+            styleStyledRow(titleRow, GSTR1_STYLES.sheetTitle);
+
+            writeSectionToWorksheet(sheetWiseWs, 'B2B Supplies', GSTR1_STYLES.b2b, sheetB2bMap, sheetB2bTotals);
+            writeSectionToWorksheet(sheetWiseWs, 'B2C Supplies', GSTR1_STYLES.b2c, sheetB2cMap, sheetB2cTotals);
+
+            const subtotalRow = sheetWiseWs.addRow(buildGstr1TotalArray(`${sheetInfo.name} Total`, sheetTotals));
+            styleStyledRow(subtotalRow, GSTR1_STYLES.sheetTotal);
+            sheetWiseWs.addRow([]); // Blank separator row between sheets
+            sheetWiseWs.addRow([]);
+
+            perSheetSummaries.push({
+                sheetName: sheetInfo.name,
+                uniqueHsnCount: sheetUniqueHsns.size,
+                totalAmount: roundMoney(sheetTotals.totalAmount),
+                taxableAmount: roundMoney(sheetTotals.taxableAmount),
+                taxAmount: roundMoney(sheetTotals.taxAmount)
+            });
+        }
+
+        // Write Sheet 2 (Total B2B across all sheets)
+        const b2bTitleRow = totalB2bWs.addRow(['Total B2B - HSN Summary (All Sheets Combined)']);
+        styleStyledRow(b2bTitleRow, GSTR1_STYLES.b2b);
+        totalB2bWs.addRow([]);
+
+        const b2bHasRows = writeSectionToWorksheet(totalB2bWs, 'B2B Supplies', GSTR1_STYLES.b2b, globalB2bMap, globalB2bTotals);
+        if (!b2bHasRows) {
+            const emptyB2bRow = totalB2bWs.addRow(['No B2B Supplies found across uploaded sheets.']);
+            styleDataRow(emptyB2bRow, 1);
+        }
+
+        // Write Sheet 3 (Total B2C across all sheets)
+        const b2cTitleRow = totalB2cWs.addRow(['Total B2C - HSN Summary (All Sheets Combined)']);
+        styleStyledRow(b2cTitleRow, GSTR1_STYLES.b2c);
+        totalB2cWs.addRow([]);
+
+        const b2cHasRows = writeSectionToWorksheet(totalB2cWs, 'B2C Supplies', GSTR1_STYLES.b2c, globalB2cMap, globalB2cTotals);
+        if (!b2cHasRows) {
+            const emptyB2cRow = totalB2cWs.addRow(['No B2C Supplies found across uploaded sheets.']);
+            styleDataRow(emptyB2cRow, 1);
+        }
+
+        const colWidths = [16, 26, 12, 12, 18, 12, 18, 15, 15, 15, 12, 16];
+        sheetWiseWs.columns = colWidths.map(width => ({ width }));
+        totalB2bWs.columns = colWidths.map(width => ({ width }));
+        totalB2cWs.columns = colWidths.map(width => ({ width }));
+
+        const buffer = await outputWorkbook.xlsx.writeBuffer();
+
+        const summaryPayload = {
+            uniqueHsnCount: globalUniqueHsns.size,
+            sheetCount: perSheetSummaries.length,
+            perSheetSummaries,
+            grandTotals: {
+                quantity: Number(globalTotals.quantity.toFixed(4)),
+                totalAmount: roundMoney(globalTotals.totalAmount),
+                taxableAmount: roundMoney(globalTotals.taxableAmount),
+                igst: roundMoney(globalTotals.igst),
+                cgst: roundMoney(globalTotals.cgst),
+                sgst: roundMoney(globalTotals.sgst),
+                cess: roundMoney(globalTotals.cess),
+                taxAmount: roundMoney(globalTotals.taxAmount)
+            }
+        };
+
+        res.setHeader('Access-Control-Expose-Headers', 'X-GSTR1-Summary');
+        res.setHeader('X-GSTR1-Summary', JSON.stringify(summaryPayload));
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', 'attachment; filename=gstr1_hsn_consolidated.xlsx');
+
+        return res.send(buffer);
+    } catch (err) {
+        console.error('Process GSTR1 error:', err);
+        return res.status(500).json({ error: 'Failed to consolidate GSTR-1 workbook.' });
+    }
+});
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => console.log(`Voucher engine running on port ${PORT}`));
