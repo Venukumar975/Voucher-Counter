@@ -21,16 +21,27 @@ async function loadWorkbook(file) {
     return workbook;
 }
 
-// Safely extract scalar value from an ExcelJS cell (handles formulas, richText, etc.)
+// Safely extract scalar value from an ExcelJS cell (handles formulas, richText, errors, etc.)
 function getCellScalar(cell) {
     if (!cell || cell.value === null || cell.value === undefined) return '';
     const val = cell.value;
     if (typeof val === 'object') {
-        if (val.result !== undefined) return val.result;
+        if (val instanceof Date) return val.toISOString();
+        if (val.result !== undefined) {
+            if (val.result === null || typeof val.result === 'object') return '';
+            return val.result;
+        }
         if (Array.isArray(val.richText)) return val.richText.map(rt => rt.text).join('');
         if (val.text !== undefined) return val.text;
+        return '';
     }
     return val;
+}
+
+function cleanTextField(val) {
+    const str = String(val ?? '').trim();
+    if (!str || /^(-+|n\/?a|null|undefined)$/i.test(str)) return '';
+    return str;
 }
 
 function parseQuantity(val) {
@@ -339,11 +350,13 @@ const GSTR1_HEADER_ALIASES = {
 const GSTR1_KEY_LABELS = {
     hsn: 'HSN/SAC',
     totalAmount: 'Total Amount / Total Value',
+    taxRate: 'Tax Rate',
     taxableAmount: 'Taxable Amount',
     taxAmount: 'Tax Amount / Total Tax'
 };
 
-const GSTR1_REQUIRED_KEYS = ['hsn', 'totalAmount', 'taxableAmount', 'taxAmount'];
+const GSTR1_REQUIRED_KEYS = ['hsn', 'totalAmount', 'taxRate', 'taxableAmount', 'taxAmount'];
+const GSTR1_MUST_HAVE_CELL_KEYS = ['taxRate', 'totalAmount', 'taxableAmount', 'taxAmount'];
 const GSTR1_OUTPUT_HEADERS = [
     'HSN/SAC', 'Description', 'UQC', 'Quantity', 'Total Amount',
     'Tax Rate', 'Taxable Amount', 'IGST', 'CGST', 'SGST/UTGST', 'Cess', 'Tax Amount'
@@ -396,6 +409,8 @@ function validateWorkbookHeaders(workbook, headerRowNumber) {
     let referenceKeys = null;
     const sheetResults = [];
     const hsnRatesMap = new Map();
+    const missingValueIssues = [];
+    let totalMissingValueCount = 0;
 
     for (let idx = 0; idx < workbook.worksheets.length; idx++) {
         const ws = workbook.worksheets[idx];
@@ -434,6 +449,7 @@ function validateWorkbookHeaders(workbook, headerRowNumber) {
         }
 
         let hsnRowCount = null;
+        let sheetMissingCount = 0;
         if (info.colMap.hsn) {
             hsnRowCount = 0;
             ws.eachRow((row, rowNumber) => {
@@ -451,16 +467,47 @@ function validateWorkbookHeaders(workbook, headerRowNumber) {
                         hsnRatesMap.get(hsn).set(normRate.key, normRate.display);
                     }
                 }
+
+                // Check must-have value columns for blank / null / '-' / 'N/A'
+                const missingCols = [];
+                for (const key of GSTR1_MUST_HAVE_CELL_KEYS) {
+                    if (!info.colMap[key]) continue;
+                    const cellVal = getCellScalar(row.getCell(info.colMap[key]));
+                    const isBlank = key === 'taxRate'
+                        ? normalizeTaxRate(cellVal).key === ''
+                        : cleanTextField(cellVal) === '';
+                    if (isBlank) {
+                        missingCols.push(GSTR1_KEY_LABELS[key] || key);
+                    }
+                }
+                if (missingCols.length > 0) {
+                    sheetMissingCount += 1;
+                    totalMissingValueCount += 1;
+                    if (missingValueIssues.length < 100) {
+                        missingValueIssues.push({
+                            sheetName: name,
+                            rowNumber,
+                            hsn,
+                            missingColumns: missingCols
+                        });
+                    }
+                }
             });
+        }
+
+        if (valid && sheetMissingCount > 0) {
+            status = 'warning';
+            issues.push(`${sheetMissingCount} row(s) have blank/missing required values.`);
         }
 
         sheetResults.push({
             name,
             rowCount: ws.rowCount,
             hsnRowCount,
+            sheetMissingCount,
             valid,
             status,
-            message: valid ? `All ${info.rawHeaders.length} headers matched at row ${headerRowNumber}` : issues.join(' '),
+            message: issues.length === 0 ? `All ${info.rawHeaders.length} headers matched at row ${headerRowNumber}` : issues.join(' '),
             detectedHeaders: info.rawHeaders,
             unrecognizedHeaders: info.unrecognizedHeaders,
             colMap: info.colMap
@@ -479,8 +526,18 @@ function validateWorkbookHeaders(workbook, headerRowNumber) {
     }
     multiRateHsns.sort((a, b) => a.hsn.localeCompare(b.hsn, undefined, { numeric: true, sensitivity: 'base' }));
 
-    const allSheetsValid = sheetResults.length > 0 && sheetResults.every(s => s.valid);
-    return { allSheetsValid, sheetResults, multiRateHsns };
+    const allHeadersValid = sheetResults.length > 0 && sheetResults.every(s => s.valid);
+    const hasMissingValues = totalMissingValueCount > 0;
+    const allSheetsValid = allHeadersValid && !hasMissingValues;
+    return {
+        allSheetsValid,
+        allHeadersValid,
+        hasMissingValues,
+        totalMissingValueCount,
+        missingValueIssues,
+        sheetResults,
+        multiRateHsns
+    };
 }
 
 function roundMoney(num) {
@@ -516,7 +573,7 @@ function normalizeTaxRate(val) {
         return { key: String(clean), display: clean };
     }
     const str = String(val).replace(/%/g, '').trim();
-    if (!str) return { key: '', display: '' };
+    if (!str || /^(-+|n\/?a|null|undefined)$/i.test(str)) return { key: '', display: '' };
     const num = Number(str);
     if (Number.isFinite(num)) {
         const clean = Number(num.toFixed(4));
@@ -663,11 +720,23 @@ app.post('/inspect-gstr1', upload.single('file'), async (req, res) => {
 
         const headerRowNumber = Math.max(1, parseInt(req.body.headerRowNumber, 10) || 9);
         const workbook = await loadWorkbook(req.file);
-        const { allSheetsValid, sheetResults, multiRateHsns } = validateWorkbookHeaders(workbook, headerRowNumber);
+        const {
+            allSheetsValid,
+            allHeadersValid,
+            hasMissingValues,
+            totalMissingValueCount,
+            missingValueIssues,
+            sheetResults,
+            multiRateHsns
+        } = validateWorkbookHeaders(workbook, headerRowNumber);
 
         return res.json({
             headerRowNumber,
             allSheetsValid,
+            allHeadersValid,
+            hasMissingValues,
+            totalMissingValueCount,
+            missingValueIssues,
             multiRateHsns,
             sheets: sheetResults.map(({ colMap, ...rest }) => rest)
         });
@@ -684,12 +753,13 @@ app.post('/process-gstr1', upload.single('file'), async (req, res) => {
 
         const headerRowNumber = Math.max(1, parseInt(req.body.headerRowNumber, 10) || 9);
         const workbook = await loadWorkbook(req.file);
-        const { allSheetsValid, sheetResults } = validateWorkbookHeaders(workbook, headerRowNumber);
+        const { allSheetsValid, allHeadersValid, hasMissingValues, totalMissingValueCount, sheetResults } = validateWorkbookHeaders(workbook, headerRowNumber);
 
         if (!allSheetsValid) {
-            return res.status(400).json({
-                error: `Header validation failed at row ${headerRowNumber}. Please fix the highlighted sheets or change the header row number.`
-            });
+            const errorMsg = !allHeadersValid
+                ? `Header validation failed at row ${headerRowNumber}. Please fix the highlighted sheets or change the header row number.`
+                : `${totalMissingValueCount} row(s) have blank/missing required values (Tax Rate, Total Amount, Taxable Amount, or Tax Amount). Please fill them in Excel first.`;
+            return res.status(400).json({ error: errorMsg });
         }
 
         const globalB2bMap = new Map();
@@ -738,8 +808,8 @@ app.post('/process-gstr1', upload.single('file'), async (req, res) => {
                 if (/^(grand\s*)?total$/i.test(hsn)) return;
 
                 const rowData = {
-                    description: colMap.description ? String(getCellScalar(row.getCell(colMap.description))).trim() : '',
-                    uqc: colMap.uqc ? String(getCellScalar(row.getCell(colMap.uqc))).trim() : '',
+                    description: colMap.description ? cleanTextField(getCellScalar(row.getCell(colMap.description))) : '',
+                    uqc: colMap.uqc ? cleanTextField(getCellScalar(row.getCell(colMap.uqc))) : '',
                     taxRate: colMap.taxRate ? getCellScalar(row.getCell(colMap.taxRate)) : '',
                     quantity: colMap.quantity ? parseQuantity(getCellScalar(row.getCell(colMap.quantity))) : 0,
                     totalAmount: colMap.totalAmount ? parseQuantity(getCellScalar(row.getCell(colMap.totalAmount))) : 0,

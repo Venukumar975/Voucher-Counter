@@ -25,6 +25,7 @@ function App() {
   const [gstr1Loading, setGstr1Loading] = useState(false);
   const [gstr1Summary, setGstr1Summary] = useState(null);
   const [showHeaderGuide, setShowHeaderGuide] = useState(false);
+  const [showMissingValuesModal, setShowMissingValuesModal] = useState(false);
 
   const [metrics, setMetrics] = useState({});
 
@@ -200,8 +201,12 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
     try {
       const res = await axios.post(`${API_BASE}/inspect-gstr1`, formData);
       setGstr1Inspection(res.data);
-      if (res.data && !res.data.allSheetsValid) {
-        setShowHeaderGuide(true);
+      if (res.data) {
+        if (!res.data.allHeadersValid) {
+          setShowHeaderGuide(true);
+        } else if (res.data.hasMissingValues) {
+          setShowMissingValuesModal(true);
+        }
       }
     } catch (error) {
       console.error("GSTR-1 inspect error:", error);
@@ -646,9 +651,11 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
                       <p className="font-semibold">
                         {gstr1Inspection.allSheetsValid
                           ? `All ${gstr1Inspection.sheets.length} sheet(s) verified at Header Row ${gstr1Inspection.headerRowNumber}`
-                          : `Header issue detected at Row ${gstr1Inspection.headerRowNumber}`}
+                          : !gstr1Inspection.allHeadersValid
+                          ? `Header issue detected at Row ${gstr1Inspection.headerRowNumber}`
+                          : `${gstr1Inspection.totalMissingValueCount} row(s) have blank or missing required values`}
                       </p>
-                      {!gstr1Inspection.allSheetsValid && (
+                      {!gstr1Inspection.allSheetsValid && !gstr1Inspection.allHeadersValid && (
                         <div className="mt-1 space-y-1.5">
                           <p className="text-xs text-red-200/80">
                             Update the Header Row # above and click &quot;Check Row&quot;, or ensure every sheet has a single-row header at row {gstr1Inspection.headerRowNumber}.
@@ -659,6 +666,20 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
                             className="text-xs font-semibold underline text-amber-300 hover:text-amber-200"
                           >
                             View Expected Header Names &amp; Guide
+                          </button>
+                        </div>
+                      )}
+                      {!gstr1Inspection.allSheetsValid && gstr1Inspection.allHeadersValid && gstr1Inspection.hasMissingValues && (
+                        <div className="mt-1 space-y-1.5">
+                          <p className="text-xs text-red-200/80">
+                            Required columns (Tax Rate, Total Amount, Taxable Amount, Tax Amount) cannot be blank, &quot;-&quot;, or &quot;N/A&quot;.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setShowMissingValuesModal(true)}
+                            className="text-xs font-semibold underline text-amber-300 hover:text-amber-200"
+                          >
+                            View Missing Values ({gstr1Inspection.totalMissingValueCount} row{gstr1Inspection.totalMissingValueCount > 1 ? 's' : ''})
                           </button>
                         </div>
                       )}
@@ -919,7 +940,7 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
                         ['Type of Supply', 'Optional', 'Type of Supply, Supply Type'],
                         ['UQC', 'Optional', 'UQC, Unit'],
                         ['Quantity', 'Optional', 'Quantity, Total Quantity, Qty, Total Qty'],
-                        ['Tax Rate', 'Optional', 'Tax Rate, Rate, GST Rate'],
+                        ['Tax Rate', 'Required', 'Tax Rate, Rate, GST Rate'],
                         ['IGST', 'Optional', 'IGST, Integrated Tax, Integrated Tax Amount, Integrated Tax GST, IGST Amount'],
                         ['CGST', 'Optional', 'CGST, Central Tax, Central Tax Amount, Central Tax GST, CGST Amount'],
                         ['SGST / UTGST', 'Optional', 'SGST/UTGST, SGST, UTGST, State Tax, State Tax Amount, State Tax GST, SGST/UTGST Amount, SGST Amount'],
@@ -952,6 +973,71 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
                 className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-all"
               >
                 Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Missing Required Values Pop-Up Modal */}
+      {showMissingValuesModal && gstr1Inspection?.missingValueIssues?.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-gray-900 border border-red-800/70 rounded-2xl max-w-2xl w-full max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-gray-800 bg-red-950/30">
+              <div>
+                <h3 className="text-lg font-bold text-red-400">
+                  Missing Required Values ({gstr1Inspection.totalMissingValueCount} Row{gstr1Inspection.totalMissingValueCount > 1 ? 's' : ''})
+                </h3>
+                <p className="text-xs text-gray-300 mt-0.5">
+                  Tax Rate, Total Amount, Taxable Amount, and Tax Amount must always have a value (0 is allowed; blank, &quot;-&quot;, or &quot;N/A&quot; are not).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMissingValuesModal(false)}
+                className="text-gray-400 hover:text-white px-2.5 py-1 rounded-lg hover:bg-gray-800 text-sm font-semibold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-3 text-xs">
+              <div className="border border-gray-800 rounded-xl overflow-hidden">
+                <table className="w-full text-left">
+                  <thead className="bg-gray-950 text-gray-400 uppercase">
+                    <tr>
+                      <th className="px-3.5 py-2.5">Sheet Name</th>
+                      <th className="px-3.5 py-2.5">Excel Row #</th>
+                      <th className="px-3.5 py-2.5">HSN Code</th>
+                      <th className="px-3.5 py-2.5">Missing Column(s)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-800/70 text-gray-300">
+                    {gstr1Inspection.missingValueIssues.map((issue, idx) => (
+                      <tr key={`${issue.sheetName}-${issue.rowNumber}-${idx}`} className="hover:bg-gray-800/30">
+                        <td className="px-3.5 py-2 font-semibold text-gray-200">{issue.sheetName}</td>
+                        <td className="px-3.5 py-2 text-amber-300 font-mono">Row {issue.rowNumber}</td>
+                        <td className="px-3.5 py-2 font-mono text-blue-400">{issue.hsn}</td>
+                        <td className="px-3.5 py-2 text-red-300 font-semibold">{issue.missingColumns.join(', ')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {gstr1Inspection.totalMissingValueCount > gstr1Inspection.missingValueIssues.length && (
+                <p className="text-xs text-gray-400 italic">
+                  Showing first {gstr1Inspection.missingValueIssues.length} of {gstr1Inspection.totalMissingValueCount} affected rows.
+                </p>
+              )}
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-gray-800 bg-gray-950/70 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowMissingValuesModal(false)}
+                className="px-5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-sm font-semibold transition-all"
+              >
+                Got It, I&apos;ll Fix Excel
               </button>
             </div>
           </div>
