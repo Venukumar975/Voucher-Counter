@@ -395,6 +395,7 @@ function inspectSheetAtRow(ws, headerRowNumber) {
 function validateWorkbookHeaders(workbook, headerRowNumber) {
     let referenceKeys = null;
     const sheetResults = [];
+    const hsnRatesMap = new Map();
 
     for (let idx = 0; idx < workbook.worksheets.length; idx++) {
         const ws = workbook.worksheets[idx];
@@ -442,6 +443,14 @@ function validateWorkbookHeaders(workbook, headerRowNumber) {
                 if (/^(b2b|b2c)\s*supplies$/i.test(hsn)) return;
                 if (/^(grand\s*)?total$/i.test(hsn)) return;
                 hsnRowCount += 1;
+
+                if (info.colMap.taxRate) {
+                    const normRate = normalizeTaxRate(getCellScalar(row.getCell(info.colMap.taxRate)));
+                    if (normRate.key !== '') {
+                        if (!hsnRatesMap.has(hsn)) hsnRatesMap.set(hsn, new Map());
+                        hsnRatesMap.get(hsn).set(normRate.key, normRate.display);
+                    }
+                }
             });
         }
 
@@ -458,8 +467,20 @@ function validateWorkbookHeaders(workbook, headerRowNumber) {
         });
     }
 
+    const multiRateHsns = [];
+    for (const [hsn, rateEntries] of hsnRatesMap.entries()) {
+        if (rateEntries.size > 1) {
+            const rates = Array.from(rateEntries.values()).sort((a, b) => {
+                if (typeof a === 'number' && typeof b === 'number') return a - b;
+                return String(a).localeCompare(String(b), undefined, { numeric: true });
+            });
+            multiRateHsns.push({ hsn, rates });
+        }
+    }
+    multiRateHsns.sort((a, b) => a.hsn.localeCompare(b.hsn, undefined, { numeric: true, sensitivity: 'base' }));
+
     const allSheetsValid = sheetResults.length > 0 && sheetResults.every(s => s.valid);
-    return { allSheetsValid, sheetResults };
+    return { allSheetsValid, sheetResults, multiRateHsns };
 }
 
 function roundMoney(num) {
@@ -485,33 +506,58 @@ function addIntoEntry(target, rowData) {
     }
 }
 
+function normalizeTaxRate(val) {
+    if (val === null || val === undefined || val === '') {
+        return { key: '', display: '' };
+    }
+    if (typeof val === 'number') {
+        if (!Number.isFinite(val)) return { key: '', display: '' };
+        const clean = Number(val.toFixed(4));
+        return { key: String(clean), display: clean };
+    }
+    const str = String(val).replace(/%/g, '').trim();
+    if (!str) return { key: '', display: '' };
+    const num = Number(str);
+    if (Number.isFinite(num)) {
+        const clean = Number(num.toFixed(4));
+        return { key: String(clean), display: clean };
+    }
+    return { key: str.toLowerCase(), display: String(val).trim() };
+}
+
 function mergeRowIntoMap(map, hsn, rowData) {
-    if (!map.has(hsn)) {
-        map.set(hsn, {
+    const normRate = normalizeTaxRate(rowData.taxRate);
+    const groupKey = `${hsn}\u0000${normRate.key}`;
+
+    if (!map.has(groupKey)) {
+        map.set(groupKey, {
+            hsn,
             description: rowData.description,
             uqc: rowData.uqc,
-            taxRate: rowData.taxRate,
+            taxRate: normRate.display,
             ...createEmptyTotals()
         });
     }
-    const entry = map.get(hsn);
+    const entry = map.get(groupKey);
     if (!entry.description && rowData.description) entry.description = rowData.description;
     if (!entry.uqc && rowData.uqc) entry.uqc = rowData.uqc;
-    if ((entry.taxRate === '' || entry.taxRate === null || entry.taxRate === undefined) && rowData.taxRate !== '') {
-        entry.taxRate = rowData.taxRate;
-    }
     addIntoEntry(entry, rowData);
 }
 
 function sortHsnEntries(map) {
-    return Array.from(map.entries()).sort((a, b) =>
-        a[0].localeCompare(b[0], undefined, { numeric: true, sensitivity: 'base' })
-    );
+    return Array.from(map.values()).sort((a, b) => {
+        const hsnCmp = a.hsn.localeCompare(b.hsn, undefined, { numeric: true, sensitivity: 'base' });
+        if (hsnCmp !== 0) return hsnCmp;
+        const rateA = typeof a.taxRate === 'number' ? a.taxRate : Number.MAX_SAFE_INTEGER;
+        const rateB = typeof b.taxRate === 'number' ? b.taxRate : Number.MAX_SAFE_INTEGER;
+        if (rateA !== rateB) return rateA - rateB;
+        return String(a.taxRate).localeCompare(String(b.taxRate));
+    });
 }
 
-function buildGstr1RowArray(hsn, entry) {
+function buildGstr1RowArray(entry) {
     return [
-        hsn,
+        entry.hsn,
         entry.description || '',
         entry.uqc || '',
         Number(entry.quantity.toFixed(4)),
@@ -598,8 +644,8 @@ function writeSectionToWorksheet(ws, sectionLabel, sectionStyle, hsnMap, section
     const headerRow = ws.addRow(GSTR1_OUTPUT_HEADERS);
     styleStyledRow(headerRow, GSTR1_STYLES.colHeader);
 
-    for (const [hsn, entry] of entries) {
-        const dataRow = ws.addRow(buildGstr1RowArray(hsn, entry));
+    for (const entry of entries) {
+        const dataRow = ws.addRow(buildGstr1RowArray(entry));
         styleDataRow(dataRow);
     }
 
@@ -617,11 +663,12 @@ app.post('/inspect-gstr1', upload.single('file'), async (req, res) => {
 
         const headerRowNumber = Math.max(1, parseInt(req.body.headerRowNumber, 10) || 9);
         const workbook = await loadWorkbook(req.file);
-        const { allSheetsValid, sheetResults } = validateWorkbookHeaders(workbook, headerRowNumber);
+        const { allSheetsValid, sheetResults, multiRateHsns } = validateWorkbookHeaders(workbook, headerRowNumber);
 
         return res.json({
             headerRowNumber,
             allSheetsValid,
+            multiRateHsns,
             sheets: sheetResults.map(({ colMap, ...rest }) => rest)
         });
     } catch (err) {

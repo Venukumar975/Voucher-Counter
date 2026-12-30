@@ -684,6 +684,61 @@ const API_BASE = window.location.hostname === 'localhost' || window.location.hos
                   </button>
                 </div>
 
+                {/* Multi-Rate HSN Detection Box */}
+                {gstr1Inspection.multiRateHsns && (
+                  <div className={`p-4 rounded-xl border ${
+                    gstr1Inspection.multiRateHsns.length > 0
+                      ? 'bg-amber-950/30 border-amber-800/70'
+                      : 'bg-gray-950/50 border-gray-800'
+                  }`}>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <div className="flex items-center gap-2">
+                        <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                          gstr1Inspection.multiRateHsns.length > 0 ? 'bg-amber-400' : 'bg-gray-600'
+                        }`}></span>
+                        <h3 className={`text-sm font-semibold ${
+                          gstr1Inspection.multiRateHsns.length > 0 ? 'text-amber-300' : 'text-gray-300'
+                        }`}>
+                          {gstr1Inspection.multiRateHsns.length > 0
+                            ? `Multiple Tax Rates Detected (${gstr1Inspection.multiRateHsns.length} HSN code${gstr1Inspection.multiRateHsns.length > 1 ? 's' : ''})`
+                            : 'Multiple Tax Rates: —'}
+                        </h3>
+                      </div>
+                      {gstr1Inspection.multiRateHsns.length > 0 && (
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 font-semibold">
+                          Auto-grouped by HSN + Rate
+                        </span>
+                      )}
+                    </div>
+
+                    {gstr1Inspection.multiRateHsns.length > 0 ? (
+                      <>
+                        <p className="text-xs text-amber-200/80 mb-2.5">
+                          The following HSN codes appear with different tax rates and will be grouped separately per tax rate:
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {gstr1Inspection.multiRateHsns.map((item) => (
+                            <div
+                              key={item.hsn}
+                              className="flex items-center gap-2 bg-gray-950/80 border border-amber-900/60 rounded-lg px-2.5 py-1.5 text-xs"
+                            >
+                              <span className="font-mono font-semibold text-blue-400">{item.hsn}</span>
+                              <span className="text-gray-500">→</span>
+                              <span className="font-semibold text-amber-300">
+                                {item.rates.map((r) => (typeof r === 'number' ? `${r}%` : r)).join(', ')}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-xs text-gray-400">
+                        No HSN code has multiple tax rates across the uploaded sheets.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {/* Detected Sheets List */}
                 <div>
                   <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2.5">
